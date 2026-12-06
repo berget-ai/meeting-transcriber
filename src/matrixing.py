@@ -182,7 +182,7 @@ class Matrixing:
         try:
             await self.post_message(
                 room.room_id,
-                "Okej — jag lämnar rummet och transkriberar inte mer här. 👋",
+                "Okay — I'll leave the room and stop transcribing here. 👋",
             )
         except Exception:
             pass
@@ -290,9 +290,9 @@ class Matrixing:
         try:
             await self.post_message(
                 room_id,
-                "📝 Transkriberingsbot tillagd. Jag transkriberar videosamtal "
-                "i det här rummet och postar text + mötesanteckningar i trådar. "
-                "Skriv `!transcriber leave` eller ta bort mig för att stoppa.",
+                "📝 Transcription bot added. I transcribe video calls in this "
+                "room and post text + meeting notes in threads. Type "
+                "`!transcriber leave` or remove me to stop.",
             )
         except Exception:
             log.exception("greeting post failed in %s", room_id)
@@ -363,7 +363,14 @@ class Matrixing:
         )
         await self._prepare_call_key_sessions(targets)
         for user_id, device_id in targets:
-            device = self.client.device_store.get(user_id, {}).get(device_id)
+            device = next(
+                (
+                    candidate
+                    for candidate in self.client.device_store.active_user_devices(user_id)
+                    if candidate.device_id == device_id
+                ),
+                None,
+            )
             if device is None:
                 raise RuntimeError(f"Missing Olm device for {user_id}:{device_id}")
             if device.trust_state == TrustState.unset:

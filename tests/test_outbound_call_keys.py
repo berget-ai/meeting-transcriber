@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 from nio.crypto import TrustState
+from nio.crypto.device import DeviceStore
 from nio.responses import ToDeviceError
 
 from src.main import Bot, CallContext
@@ -137,10 +138,17 @@ class FakeOlm:
 class FakeClient:
     def __init__(self, *, fail_send=False):
         device = SimpleNamespace(
+            user_id="@alice:test",
+            id="DEV",
+            device_id="DEV",
+            deleted=False,
             curve25519="alice-curve",
             trust_state=TrustState.verified,
         )
-        self.device_store = {"@alice:test": {"DEV": device}}
+        # Exercise nio's real DeviceStore API so dict-shaped fakes cannot hide
+        # integration drift in outbound key distribution.
+        self.device_store = DeviceStore()
+        self.device_store.add(device)
         self.users_for_key_query = {"@unrelated:test"}
         self.access_token = "test-token"
         self.olm = FakeOlm()

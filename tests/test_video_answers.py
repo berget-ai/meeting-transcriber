@@ -34,6 +34,13 @@ def test_render_answer_frame_is_rgba_and_changes_with_answer():
     assert first != second
 
 
+def test_livekit_screen_share_publish_options_match_pinned_sdk():
+    from livekit import rtc
+
+    options = rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_SCREENSHARE)
+    assert options.source == rtc.TrackSource.SOURCE_SCREENSHARE
+
+
 def test_wrapped_lines_mark_omitted_text_with_ellipsis():
     draw = ImageDraw.Draw(Image.new("RGBA", (1280, 720)))
     lines = _wrapped_lines(draw, "many words " * 200, _font(28), 500, 3)
@@ -170,7 +177,7 @@ async def test_livekit_video_publishes_screen_share_captures_and_cleans_up(monke
             create_video_track=lambda name, source: SimpleNamespace(name=name, source=source)
         ),
         TrackPublishOptions=lambda *, source: SimpleNamespace(source=source),
-        TrackSource=SimpleNamespace(SOURCE_SCREEN_SHARE="screen-share"),
+        TrackSource=SimpleNamespace(SOURCE_SCREENSHARE="screen-share"),
         VideoFrame=FakeFrame,
         VideoBufferType=SimpleNamespace(RGBA="rgba"),
     )
@@ -224,7 +231,7 @@ async def test_cancellation_during_publish_closes_video_source(monkeypatch):
             create_video_track=lambda name, source: SimpleNamespace(name=name)
         ),
         TrackPublishOptions=lambda *, source: SimpleNamespace(source=source),
-        TrackSource=SimpleNamespace(SOURCE_SCREEN_SHARE="screen-share"),
+        TrackSource=SimpleNamespace(SOURCE_SCREENSHARE="screen-share"),
     )
     monkeypatch.setattr("src.video_answers.rtc", fake_rtc)
     video = LiveKitAnswerVideo(SimpleNamespace(local_participant=FakeParticipant()))

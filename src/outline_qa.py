@@ -92,16 +92,31 @@ class OutlineQA:
         self.berget_api_key = berget_api_key
         self.model = model
         self.search_limit = max(1, min(search_limit, 10))
+        self._http: aiohttp.ClientSession | None = None
+
+    async def _client(self) -> aiohttp.ClientSession:
+        # One worker serializes requests for the call, so a lazily created
+        # session can be reused without cross-call state or authentication.
+        if self._http is None or self._http.closed:
+            self._http = aiohttp.ClientSession()
+        return self._http
+
+    async def close(self) -> None:
+        if self._http is not None:
+            await self._http.close()
+            self._http = None
 
     async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         """HTTP seam, kept separate for deterministic tests."""
         timeout = aiohttp.ClientTimeout(total=20)
         headers = {"Authorization": f"Bearer {self.api_key}"}
-        async with aiohttp.ClientSession(timeout=timeout) as http:
-            async with http.post(f"{self.base_url}{path}", json=payload, headers=headers) as resp:
-                if resp.status != 200:
-                    raise RuntimeError(f"Outline {path} returned HTTP {resp.status}")
-                data = await resp.json()
+        http = await self._client()
+        async with http.post(
+            f"{self.base_url}{path}", json=payload, headers=headers, timeout=timeout
+        ) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"Outline {path} returned HTTP {resp.status}")
+            data = await resp.json()
         if not isinstance(data, dict):
             raise RuntimeError(f"Outline {path} returned a malformed response")
         return data
@@ -210,13 +225,14 @@ class OutlineQA:
             "temperature": 0.1,
             "max_tokens": 700,
         }
-        async with aiohttp.ClientSession(timeout=timeout) as http:
-            async with http.post(
-                f"{self.berget_api_base}/v1/chat/completions",
-                json=payload,
-                headers=headers,
-            ) as resp:
-                if resp.status != 200:
-                    raise RuntimeError(f"Berget answer generation returned HTTP {resp.status}")
-                data = await resp.json()
+        http = await self._client()
+        async with http.post(
+            f"{self.berget_api_base}/v1/chat/completions",
+            json=payload,
+            headers=headers,
+            timeout=timeout,
+        ) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"Berget answer generation returned HTTP {resp.status}")
+            data = await resp.json()
         return data["choices"][0]["message"]["content"].strip()

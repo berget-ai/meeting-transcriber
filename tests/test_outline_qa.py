@@ -152,3 +152,52 @@ async def test_no_search_results_skips_llm_and_returns_explicit_not_found():
     assert answer.text == NO_OUTLINE_ANSWER
     assert answer.sources == ()
     assert qa.chat_calls == []
+
+
+@pytest.mark.asyncio
+async def test_http_session_is_reused_and_closed(monkeypatch):
+    instances = []
+
+    class FakeResponse:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def json(self):
+            return {"data": []}
+
+    class FakeSession:
+        def __init__(self):
+            self.closed = False
+            self.calls = []
+            instances.append(self)
+
+        def post(self, url, **kwargs):
+            self.calls.append((url, kwargs))
+            return FakeResponse()
+
+        async def close(self):
+            self.closed = True
+
+    monkeypatch.setattr("src.outline_qa.aiohttp.ClientSession", FakeSession)
+    qa = OutlineQA(
+        outline_base_url="https://outline.test",
+        outline_api_key="key",
+        collection_ids=["collection-1"],
+        berget_api_base="https://api.test",
+        berget_api_key="key",
+        model="model",
+    )
+
+    await qa._post("/api/documents.search", {"query": "First?"})
+    await qa._post("/api/documents.search", {"query": "Second?"})
+    await qa.close()
+
+    assert len(instances) == 1
+    assert len(instances[0].calls) == 2
+    assert instances[0].closed
+    assert qa._http is None

@@ -137,7 +137,7 @@ class LiveKitAnswerVideo:
             published = False
             try:
                 track = rtc.LocalVideoTrack.create_video_track("outline-answers", source)
-                options = rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_SCREEN_SHARE)
+                options = rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_SCREENSHARE)
                 self.publication = await self.room.local_participant.publish_track(track, options)
                 published = True
             finally:

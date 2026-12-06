@@ -255,6 +255,7 @@ class Bot:
         self.call_contexts[room_id] = ctx
         track_tasks: dict[tuple[str, str], asyncio.Task] = {}
         insights_task: asyncio.Task | None = None
+        outline_answerer: OutlineQA | None = None
         try:
             # Force a real leave→join transition BEFORE connecting: publishers
             # only Olm-encrypt their current media key when they see a member
@@ -308,7 +309,7 @@ class Bot:
                     "OUTLINE_COLLECTION_IDS are also required"
                 )
             if self.cfg.outline_qa_enabled:
-                answerer = OutlineQA(
+                outline_answerer = OutlineQA(
                     outline_base_url=self.cfg.outline_base_url,
                     outline_api_key=self.cfg.outline_api_key,
                     collection_ids=self.cfg.outline_collection_ids,
@@ -318,7 +319,7 @@ class Bot:
                     search_limit=self.cfg.outline_search_limit,
                 )
                 ctx.outline_qa = OutlineQAVideoWorker(
-                    answerer=answerer.answer,
+                    answerer=outline_answerer.answer,
                     video=LiveKitAnswerVideo(
                         call.room,
                         before_publish=lambda: self._sync_outline_video_encryption(
@@ -393,6 +394,8 @@ class Bot:
                 await asyncio.gather(*track_tasks.values(), return_exceptions=True)
             if ctx.outline_qa is not None:
                 await ctx.outline_qa.close()
+            if outline_answerer is not None:
+                await outline_answerer.close()
             await call.close()
             self.active_calls.pop(room_id, None)
             self.call_contexts.pop(room_id, None)
@@ -412,7 +415,7 @@ class Bot:
         when the tolk pod restarted and the session had to be recreated)."""
         if not self.cfg.post_to_room or ctx.thread_root is None:
             return
-        prefix = "📡 Livetextning + insikter (ny länk)" if updated else "📡 Livetextning + insikter"
+        prefix = "📡 Live captions + insights (new link)" if updated else "📡 Live captions + insights"
         try:
             await self.matrix.post_message(
                 ctx.room_id,
@@ -507,7 +510,7 @@ class Bot:
             try:
                 await self.matrix.post_message(
                     room_id,
-                    "📝 Transkriberingen avslutad — inget tal fångades.",
+                    "📝 Transcription ended — no speech was captured.",
                     thread_root=ctx.thread_root,
                 )
             except Exception:
@@ -525,8 +528,8 @@ class Bot:
         # Fallback: råtranskriptet rakt av om LLM-renskrivningen misslyckas.
         if not summary_html:
             summary_html = "<br>".join(html.escape(line) for line in ctx.transcript)
-        plain = f"📄 Mötesanteckningar ({minutes} min)\n\n" + "\n".join(ctx.transcript)
-        body = f"📄 <b>Mötesanteckningar</b> ({minutes} min)<br>{summary_html}"
+        plain = f"📄 Meeting notes ({minutes} min)\n\n" + "\n".join(ctx.transcript)
+        body = f"📄 <b>Meeting notes</b> ({minutes} min)<br>{summary_html}"
         try:
             await self.matrix.post_message(
                 room_id,
