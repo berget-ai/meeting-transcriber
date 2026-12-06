@@ -74,7 +74,7 @@ validation is still required before production rollout.
   `io.element.call.encryption_keys`; modern sticky `m.rtc.member` key transport
   is not implemented.
 - Speaker names resolve for legacy-style LiveKit identities
-  (`@user:server:device`); slot-style identities show as `Deltagare <hash>`.
+  (`@user:server:device`); slot-style identities show as `Participant <hash>`.
 - One replica only (bot state is in-memory).
 
 ## Local run

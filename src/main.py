@@ -583,7 +583,7 @@ class Bot:
                 self.display_cache[base] = await self.matrix.display_name(room_id, base)
             return self.display_cache[base]
         # Slot-style identity (base64 hash) — no reliable matrix mapping server-side.
-        return f"Deltagare {ident[:6]}"
+        return f"Participant {ident[:6]}"
 
 
 async def _start_health_server(port: int = 8080) -> None:
