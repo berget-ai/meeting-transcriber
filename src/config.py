@@ -50,7 +50,7 @@ class Config:
     berget_api_base: str = os.environ.get("BERGET_API_BASE", "https://api.berget.ai").rstrip("/")
     realtime_url: str = os.environ.get("REALTIME_URL", "wss://api.berget.ai/v1/realtime")
     model: str = os.environ.get("TRANSCRIPTION_MODEL", "klang/pianissimo")
-    languages: list[str] = field(default_factory=lambda: _csv("TRANSCRIPTION_LANGUAGES") or ["sv"])
+    languages: list[str] = field(default_factory=lambda: _csv("TRANSCRIPTION_LANGUAGES") or ["en"])
     chunk_seconds: int = int(os.environ.get("TRANSCRIPTION_CHUNK_SECONDS", "3"))
 
     post_to_room: bool = os.environ.get("POST_TRANSCRIPTS", "true").lower() != "false"
@@ -66,13 +66,32 @@ class Config:
     # never BERGET_API_KEY).
     tolk_ingest_key: str = os.environ.get("TOLK_INGEST_KEY", "")
     tolk_base_url: str = os.environ.get("TOLK_BASE_URL", "https://tolk.berget.ai").rstrip("/")
-    tolk_source_lang: str = os.environ.get("TOLK_SOURCE_LANG", "sv")
+    tolk_source_lang: str = os.environ.get("TOLK_SOURCE_LANG", "en")
     tolk_insights_interval: int = int(os.environ.get("TOLK_INSIGHTS_INTERVAL_SECONDS", "30"))
     tolk_insights_model: str = os.environ.get("TOLK_INSIGHTS_MODEL", "moonshotai/Kimi-K3")
+
+    # Outline Q&A video. Disabled unless explicitly enabled AND scoped to at
+    # least one approved collection with a dedicated read-only API key.
+    outline_qa_requested: bool = os.environ.get("OUTLINE_QA_ENABLED", "false").lower() == "true"
+    outline_base_url: str = os.environ.get("OUTLINE_BASE_URL", "https://outline.berget.cloud").rstrip("/")
+    outline_api_key: str = os.environ.get("OUTLINE_API_KEY", "")
+    outline_collection_ids: list[str] = field(default_factory=lambda: _csv("OUTLINE_COLLECTION_IDS"))
+    outline_qa_model: str = os.environ.get("OUTLINE_QA_MODEL", "moonshotai/Kimi-K3")
+    outline_search_limit: int = int(os.environ.get("OUTLINE_SEARCH_LIMIT", "3"))
+    outline_qa_queue_size: int = int(os.environ.get("OUTLINE_QA_QUEUE_SIZE", "4"))
+    outline_qa_dedup_seconds: int = int(os.environ.get("OUTLINE_QA_DEDUP_SECONDS", "60"))
 
     @property
     def tolk_enabled(self) -> bool:
         return bool(self.tolk_ingest_key)
+
+    @property
+    def outline_qa_enabled(self) -> bool:
+        return bool(
+            self.outline_qa_requested
+            and self.outline_api_key
+            and self.outline_collection_ids
+        )
     # How often we check MatrixRTC rooms for active sessions (seconds).
     poll_interval: int = int(os.environ.get("POLL_INTERVAL", "15"))
     # Zombie-room watchdog: leave+rejoin when no LiveKit events AND no audio

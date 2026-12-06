@@ -44,6 +44,10 @@ spec:
               value: "wss://api.berget.ai/v1/realtime"
             - name: TRANSCRIPTION_MODEL
               value: "klang/pianissimo"
+            - name: TRANSCRIPTION_LANGUAGES
+              value: "en"
+            - name: TOLK_SOURCE_LANG
+              value: "en"
           envFrom:
             - secretRef:
                 name: meeting-transcriber-secrets
