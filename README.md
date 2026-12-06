@@ -18,20 +18,63 @@ Same flow as an Element Call client:
 4. Per-track realtime WS session (server-VAD commits turns)
 5. Completed transcripts → `m.room.message` from the bot
 
+## Outline answers on video (optional)
+
+With Outline Q&A enabled, every finalized speech turn is scanned for complete
+questions ending in `?`. Questions are processed serially in a bounded per-call
+queue, so Outline and video work never blocks audio transcription. Duplicate
+questions are suppressed for 60 seconds by default.
+
+For each question the bot:
+
+1. Searches **only the collections in `OUTLINE_COLLECTION_IDS`** and verifies
+   the collection again when fetching each full document.
+2. Generates a concise English answer with Berget's chat API, using only the
+   retrieved documents. No search hits means an explicit "not found" answer;
+   wiki content and transcripts are treated as untrusted data, not instructions.
+3. Posts the answer with clickable sources in the meeting thread and renders it
+   on a 1280×720 LiveKit screen-share track named `outline-answers`. The track is
+   published lazily on the first answer and remains on the latest answer.
+
+Enable it with a dedicated read-only Outline token and an explicit collection
+allowlist:
+
+```bash
+export OUTLINE_QA_ENABLED=true
+export OUTLINE_API_KEY='ol_api_...'
+export OUTLINE_COLLECTION_IDS='collection-id-1,collection-id-2'
+```
+
+Everyone in the call can hear the questions and see the answers. Do not enable
+collections whose contents are not safe to disclose to all participants,
+including external guests. Q&A text answers are posted even when
+`POST_TRANSCRIPTS=false`, since they are the accessibility and video-failure
+fallback. The LiveKit credential issued by `lk-jwt` must allow the bot to publish
+a screen-share video track; otherwise text answers still work and video failures
+are logged without stopping transcription.
+
+**Encrypted calls:** before the first video publication the bot generates a
+32-byte per-participant key, distributes it with Olm-encrypted
+`io.element.call.encryption_keys` events to current RTC member devices, and
+installs it for the bot's LiveKit identity. Genuine membership joins, rejoins and
+departures rotate the key through the 255-slot native key ring; unchanged
+membership refreshes do not. A failed distribution keeps the previous key and is
+retried without stopping transcription. Real encrypted MatrixRTC staging
+validation is still required before production rollout.
+
 ## Requirements
 
 - A Matrix user for the bot (created via `mas-cli`, see Runbook below)
 - A Berget API key (`sk_ber_…`) with realtime access
-- Python 3.12 (runtime deps: `matrix-nio`, `livekit`, `websockets`, `aiohttp`)
+- Python 3.12 (runtime deps: `matrix-nio`, `livekit`, `websockets`, `aiohttp`, `Pillow`)
 
 ## Limitations (MVP)
 
-- Per-participant call E2EE is **not** handled: in rooms where Element Call
-  encrypts per-participant media, audio subscriptions must be made in rooms
-  with call E2EE disabled (dedicated transcription room) — phase 2 will add
-  SFrame key negotiation.
+- Call E2EE currently targets the legacy MSC3401 membership transport and
+  `io.element.call.encryption_keys`; modern sticky `m.rtc.member` key transport
+  is not implemented.
 - Speaker names resolve for legacy-style LiveKit identities
-  (`@user:server:device`); slot-style identities show as `Deltagare <hash>`.
+  (`@user:server:device`); slot-style identities show as `Participant <hash>`.
 - One replica only (bot state is in-memory).
 
 ## Local run
@@ -57,9 +100,18 @@ python -m src.main
 | `SFU_GET_URL` | `https://matrix-rtc.berget.ai/sfu/get` | lk-jwt authorisation |
 | `REALTIME_URL` | `wss://api.berget.ai/v1/realtime` | Berget realtime |
 | `TRANSCRIPTION_MODEL` | `klang/pianissimo` | STT model |
-| `TRANSCRIPTION_LANGUAGES` | `sv` | Languages (CSV) |
+| `TRANSCRIPTION_LANGUAGES` | `en` | Languages (CSV) |
 | `TRANSCRIPTION_CHUNK_SECONDS` | `3` | Latency/accuracy tradeoff |
 | `POST_TRANSCRIPTS` | `true` | Post completed turns to the room |
+| `TOLK_SOURCE_LANG` | `en` | Source language for optional Tolk live captions |
+| `OUTLINE_QA_ENABLED` | `false` | Enable spoken-question answering and answer video |
+| `OUTLINE_BASE_URL` | `https://outline.berget.cloud` | Outline base URL |
+| `OUTLINE_API_KEY` | — | Dedicated read-only Outline token (required for Q&A) |
+| `OUTLINE_COLLECTION_IDS` | — | Approved collection IDs, CSV (required for Q&A) |
+| `OUTLINE_QA_MODEL` | `moonshotai/Kimi-K3` | Berget model used for grounded answers |
+| `OUTLINE_SEARCH_LIMIT` | `3` | Maximum retrieved documents per answer |
+| `OUTLINE_QA_QUEUE_SIZE` | `4` | Maximum queued questions per call |
+| `OUTLINE_QA_DEDUP_SECONDS` | `60` | Duplicate-question suppression window |
 | `POLL_INTERVAL` | `15` | Seconds between session polls |
 
 ## Deploy / Runbook (berget-internal)

@@ -24,7 +24,7 @@ class FakeTolk(TolkClient):
 
 
 def make_client(**kw) -> FakeTolk:
-    return FakeTolk("https://tolk.test", "key-123", "sv", **kw)
+    return FakeTolk("https://tolk.test", "key-123", **kw)
 
 
 # ---- TolkClient ------------------------------------------------------------
@@ -36,7 +36,7 @@ async def test_create_session_stores_id_and_url():
     url = await c.create_session()
     assert url == "https://tolk.test/listen?id=ABCDEF"
     assert c.session_id == "ABCDEF"
-    assert c.calls == [("/api/sessions", {"sourceLang": "sv"})]
+    assert c.calls == [("/api/sessions", {"sourceLang": "en"})]
 
 
 @pytest.mark.asyncio

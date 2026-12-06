@@ -1,21 +1,31 @@
 """Matrix client operations: invites, room membership state, posting text,
-E2EE device keys (vodozemac) and MatrixRTC call-encryption-key reception."""
+E2EE device keys (vodozemac) and MatrixRTC call-key reception/distribution."""
 from __future__ import annotations
 
 import asyncio
 import base64
 import logging
 import os
+from dataclasses import dataclass
 from typing import Any, Callable, Awaitable
 
 import aiohttp
 import time
 
 from nio import AsyncClient, AsyncClientConfig, RoomMessageText
+from nio.api import Api
+from nio.crypto import TrustState
 from nio.crypto.olm_machine import Olm
+from nio.event_builders.direct_messages import ToDeviceMessage
 from nio.events.to_device import OlmEvent, UnknownToDeviceEvent
 from nio.exceptions import OlmUnverifiedDeviceError
-from nio.responses import RoomSendError
+from nio.responses import (
+    KeysClaimError,
+    KeysQueryError,
+    KeysQueryResponse,
+    RoomSendError,
+    ToDeviceError,
+)
 
 from .config import Config
 
@@ -23,6 +33,42 @@ log = logging.getLogger(__name__)
 
 MSC3401_MEMBER = "org.matrix.msc3401.call.member"
 CALL_KEYS_EVENT = "io.element.call.encryption_keys"
+CALL_KEY_RING_SIZE = 255  # LiveKit native currently clamps a 256 request to 255 slots.
+
+
+@dataclass(frozen=True)
+class RtcDevice:
+    """One live MatrixRTC membership and its authenticated Olm target."""
+
+    user_id: str
+    device_id: str
+    membership_id: str
+    created_ts: int
+
+    @property
+    def target(self) -> tuple[str, str]:
+        return self.user_id, self.device_id
+
+
+def build_call_key_content(
+    room_id: str,
+    user_id: str,
+    device_id: str,
+    key: bytes,
+    index: int,
+) -> dict[str, Any]:
+    """Legacy MatrixRTC per-participant key event, compatible with Element Call."""
+    if len(key) not in (16, 32) or not 0 <= index < CALL_KEY_RING_SIZE:
+        raise ValueError("Invalid MatrixRTC media key or key-ring index")
+    member_id = f"{user_id}:{device_id}"
+    media_key = {"key": base64.b64encode(key).decode("ascii"), "index": index}
+    return {
+        "room_id": room_id,
+        "member_id": member_id,
+        "member": {"id": member_id, "claimed_device_id": device_id},
+        "media_key": media_key,
+        "keys": media_key,  # deprecated duplicate retained by matrix-js-sdk
+    }
 
 
 def _patch_olm_custom_events() -> None:
@@ -115,6 +161,11 @@ class Matrixing:
         # room_id → epoch when we left/were kicked; re-invites are refused
         # during cfg.invite_cooldown_seconds (kick-respect).
         self.invite_cooldowns: dict[str, float] = {}
+        # Stable created_ts across 30-minute membership refreshes; replacing it
+        # would make Element Call treat every refresh as a new RTC membership.
+        self._call_membership_created: dict[str, int] = {}
+        # Serialize query+claim across calls sharing this nio client/store.
+        self._call_key_session_lock = asyncio.Lock()
         # ClientSession is created lazily: it must exist inside a running
         # event loop, so __init__ (called synchronously) cannot own it.
         self._http: aiohttp.ClientSession | None = None
@@ -131,7 +182,7 @@ class Matrixing:
         try:
             await self.post_message(
                 room.room_id,
-                "Okej — jag lämnar rummet och transkriberar inte mer här. 👋",
+                "Okay — I'll leave the room and stop transcribing here. 👋",
             )
         except Exception:
             pass
@@ -239,9 +290,9 @@ class Matrixing:
         try:
             await self.post_message(
                 room_id,
-                "📝 Transkriberingsbot tillagd. Jag transkriberar videosamtal "
-                "i det här rummet och postar text + mötesanteckningar i trådar. "
-                "Skriv `!transcriber leave` eller ta bort mig för att stoppa.",
+                "📝 Transcription bot added. I transcribe video calls in this "
+                "room and post text + meeting notes in threads. Type "
+                "`!transcriber leave` or remove me to stop.",
             )
         except Exception:
             log.exception("greeting post failed in %s", room_id)
@@ -261,15 +312,119 @@ class Matrixing:
             rooms.update(self.client.rooms.keys())
         return sorted(rooms)
 
-    async def active_rtc_sessions(self, room_id: str) -> list[dict[str, Any]]:
-        """Active per-device MSC3401 call.member contents (may be [])."""
+    async def active_rtc_state(self, room_id: str) -> tuple[list[dict[str, Any]], list[RtcDevice]]:
+        """Return call membership contents plus authenticated, unexpired devices."""
         http = await self._session()
         url = f"{self.cfg.homeserver}/_matrix/client/v3/rooms/{room_id}/state"
         async with http.get(url) as resp:
             if resp.status != 200:
-                return []
+                # Unknown membership must never look like an authoritative empty
+                # call: that would rotate video to a key no recipient received.
+                raise RuntimeError(f"Matrix room-state fetch returned HTTP {resp.status}")
             events = await resp.json()
-        return extract_sessions(events)
+        return extract_sessions(events), extract_rtc_devices(events)
+
+    async def active_rtc_sessions(self, room_id: str) -> list[dict[str, Any]]:
+        """Active per-device MSC3401 call.member contents (may be [])."""
+        try:
+            sessions, _ = await self.active_rtc_state(room_id)
+        except RuntimeError:
+            return []
+        return sessions
+
+    async def active_rtc_devices(self, room_id: str) -> list[RtcDevice]:
+        _, devices = await self.active_rtc_state(room_id)
+        return devices
+
+    async def distribute_call_key(
+        self,
+        room_id: str,
+        key: bytes,
+        index: int,
+        recipients: list[RtcDevice],
+    ) -> None:
+        """Olm-encrypt one outbound media key to the selected RTC devices.
+
+        No key material is logged. Any failed recipient aborts the rollout so
+        the caller keeps using its previous key and can retry the complete set.
+        """
+        targets = sorted(
+            {
+                (device.user_id, device.device_id)
+                for device in recipients
+                if (device.user_id, device.device_id)
+                != (self.cfg.user_id, self.cfg.device_id)
+            }
+        )
+        if not targets:
+            return
+        content = build_call_key_content(
+            room_id, self.cfg.user_id, self.cfg.device_id, key, index
+        )
+        await self._prepare_call_key_sessions(targets)
+        for user_id, device_id in targets:
+            device = next(
+                (
+                    candidate
+                    for candidate in self.client.device_store.active_user_devices(user_id)
+                    if candidate.device_id == device_id
+                ),
+                None,
+            )
+            if device is None:
+                raise RuntimeError(f"Missing Olm device for {user_id}:{device_id}")
+            if device.trust_state == TrustState.unset:
+                # Match the bot's existing TOFU policy, but only for the exact
+                # RTC recipient rather than verifying every known device.
+                self.client.verify_device(device)
+            if device.trust_state != TrustState.verified:
+                raise RuntimeError(f"Untrusted Olm device for {user_id}:{device_id}")
+            session = self.client.olm.session_store.get(device.curve25519)
+            if session is None:
+                raise RuntimeError(f"Missing Olm session for {user_id}:{device_id}")
+            # nio 0.26 has no public encrypt-to-device helper. Keep the private
+            # call isolated here; it adds authenticated sender/recipient fields.
+            encrypted = self.client.olm._olm_encrypt(
+                session, device, CALL_KEYS_EVENT, content
+            )
+            message = ToDeviceMessage(
+                type="m.room.encrypted",
+                recipient=user_id,
+                recipient_device=device_id,
+                content=encrypted,
+            )
+            response = await self.client.to_device(message)
+            if isinstance(response, ToDeviceError):
+                raise RuntimeError(
+                    f"Call-key send failed for {user_id}:{device_id}: {response.status_code}"
+                )
+        log.info("distributed call media key index %d to %d RTC devices", index, len(targets))
+
+    async def _prepare_call_key_sessions(self, targets: list[tuple[str, str]]) -> None:
+        """Ensure device keys and Olm sessions only for selected RTC devices."""
+        async with self._call_key_session_lock:
+            users = sorted({user_id for user_id, _ in targets})
+            # AsyncClient.keys_query() uses a shared, ever-growing user set.
+            # Build the request explicitly so unrelated rooms/users are excluded.
+            method, path, data = Api.keys_query(self.client.access_token, users)
+            response = await self.client._send(KeysQueryResponse, method, path, data)
+            if isinstance(response, KeysQueryError):
+                raise RuntimeError(f"Device-key query failed: {response.status_code}")
+            wanted = set(targets)
+            missing = self.client.olm.get_missing_sessions(users)
+            missing = {
+                user_id: [
+                    device_id
+                    for device_id in device_ids
+                    if (user_id, device_id) in wanted
+                ]
+                for user_id, device_ids in missing.items()
+            }
+            missing = {user_id: ids for user_id, ids in missing.items() if ids}
+            if missing:
+                response = await self.client.keys_claim(missing)
+                if isinstance(response, KeysClaimError):
+                    raise RuntimeError(f"Olm one-time-key claim failed: {response.status_code}")
 
     async def openid_token(self) -> dict[str, Any]:
         http = await self._session()
@@ -376,11 +531,16 @@ class Matrixing:
         state_key = f"_{self.cfg.user_id}_{self.cfg.device_id}_m.call"
         content: dict[str, Any] = {}
         if active:
+            now_ms = int(time.time() * 1000)
+            created_ts = self._call_membership_created.setdefault(room_id, now_ms)
             content = {
                 "application": "m.call",
                 "call_id": "",
+                "created_ts": created_ts,
                 "device_id": self.cfg.device_id,
-                "expires": 14_400_000,  # 4 h, same as Element Call
+                # created_ts stays stable, but the relative lifetime grows on
+                # each refresh so absolute expiry remains now + four hours.
+                "expires": 14_400_000 + max(0, now_ms - created_ts),
                 "foci_preferred": [
                     {
                         "livekit_alias": room_id,
@@ -393,6 +553,8 @@ class Matrixing:
                 "membershipID": f"{self.cfg.user_id}:{self.cfg.device_id}",
                 "scope": "m.room",
             }
+        else:
+            self._call_membership_created.pop(room_id, None)
         http = await self._session()
         url = (
             f"{self.cfg.homeserver}/_matrix/client/v3/rooms/{room_id}"
@@ -437,6 +599,71 @@ def extract_sessions(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def extract_rtc_devices(
+    events: list[dict[str, Any]], *, now_ms: int | None = None
+) -> list[RtcDevice]:
+    """Extract unexpired RTC devices with stable replacement fingerprints.
+
+    Event sender is the Olm user, while device_id/membershipID come from the
+    membership content. created_ts distinguishes a genuine rejoin from an
+    unchanged refresh; origin_server_ts is only the backward-compatible fallback.
+    """
+    now = int(time.time() * 1000) if now_ms is None else now_ms
+    joined_users = {
+        event.get("state_key")
+        for event in events
+        if event.get("type") == "m.room.member"
+        and isinstance(event.get("content"), dict)
+        and event["content"].get("membership") == "join"
+        and isinstance(event.get("state_key"), str)
+    }
+    devices: set[RtcDevice] = set()
+    for event in events:
+        if event.get("type") != MSC3401_MEMBER:
+            continue
+        content = event.get("content")
+        if isinstance(content, dict):
+            memberships = [content] if content else []
+        elif isinstance(content, list):
+            memberships = [m for m in content if isinstance(m, dict) and m]
+        else:
+            memberships = []
+        sender = event.get("sender")
+        if (
+            not isinstance(sender, str)
+            or not sender.startswith("@")
+            or sender not in joined_users
+        ):
+            continue
+        for membership in memberships:
+            device_id = membership.get("device_id")
+            if not isinstance(device_id, str) or not device_id:
+                continue
+            if membership.get("application", "m.call") != "m.call":
+                continue
+            if membership.get("scope", "m.room") != "m.room":
+                continue
+            try:
+                created_ts = int(
+                    membership.get("created_ts") or event.get("origin_server_ts") or 0
+                )
+                # MSC3401's normal four-hour default; zero/negative/missing
+                # timestamps are not accepted as an immortal membership.
+                expires = int(membership.get("expires", 14_400_000))
+            except (TypeError, ValueError):
+                continue
+            if created_ts <= 0 or expires <= 0 or created_ts + expires <= now:
+                continue
+            membership_id = str(
+                membership.get("membershipID") or f"{sender}:{device_id}"
+            )
+            devices.add(RtcDevice(sender, device_id, membership_id, created_ts))
+    return sorted(
+        devices,
+        key=lambda d: (d.user_id, d.device_id, d.membership_id, d.created_ts),
+    )
+
+
 def parse_call_key_event(
     content: dict[str, Any],
 ) -> tuple[str, str, bytes, int] | None:
@@ -444,7 +671,8 @@ def parse_call_key_event(
 
     Current shape: {room_id, member_id, media_key:{index,key}, member:
     {claimed_device_id,id}}; `keys` is the deprecated duplicate of media_key.
-    Key is base64 (padded or unpadded), 16 raw bytes. None when malformed.
+    Key is padded/unpadded base64 with 16 raw bytes (legacy) or 32 (current).
+    LiveKit's native key ring accepts indices 0…254. None when malformed.
     """
     room_id = content.get("room_id")
     member = content.get("member") or {}
@@ -453,12 +681,20 @@ def parse_call_key_event(
     if not (room_id and device_id and isinstance(key_obj, dict)):
         return None
     raw = key_obj.get("key", "")
+    if not isinstance(raw, str):
+        return None
     # Spec comment says unpadded base64; js-sdk currently emits padded.
     raw += "=" * (-len(raw) % 4)
     try:
         key_bytes = base64.b64decode(raw)
     except Exception:
         return None
-    if len(key_bytes) != 16:
+    if len(key_bytes) not in (16, 32):
         return None
-    return room_id, device_id, key_bytes, int(key_obj.get("index", 0))
+    try:
+        index = int(key_obj.get("index", 0))
+    except (TypeError, ValueError):
+        return None
+    if not 0 <= index < CALL_KEY_RING_SIZE:
+        return None
+    return room_id, device_id, key_bytes, index

@@ -12,16 +12,19 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+import secrets
 import time
 from dataclasses import dataclass, field
 from typing import Any
 
 from .config import config
-from .matrixing import Matrixing
+from .matrixing import Matrixing, RtcDevice
+from .outline_qa import OutlineAnswer, OutlineQA
 from .rtc import CallRoom, fetch_sfu_credentials
 from .summarize import summarize
 from .tolk import INSIGHT_CATEGORIES, TolkClient, extract_insights, format_insight
 from .transcribe import RealtimeSession
+from .video_answers import LiveKitAnswerVideo, OutlineQAVideoWorker
 
 log = logging.getLogger(__name__)
 
@@ -76,6 +79,14 @@ class CallContext:
     # Tolk (LiveText): per-call session client, created when TOLK_INGEST_KEY
     # is set — gets every finalized turn + rolling insights upserts.
     tolk: TolkClient | None = None
+    # Optional serialized Outline Q&A pipeline and its LiveKit video track.
+    outline_qa: OutlineQAVideoWorker | None = None
+    # Current RTC membership fingerprints and this participant's outbound key.
+    rtc_devices: frozenset[RtcDevice] = frozenset()
+    outline_media_key: bytes | None = field(default=None, repr=False)
+    outline_media_key_index: int = -1
+    outline_key_members: frozenset[RtcDevice] = frozenset()
+    outline_key_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def add(self, speaker: str, text: str) -> None:
         self.transcript.append(f"{speaker}: {text}")
@@ -92,6 +103,7 @@ class Bot:
         self.matrix.on_call_key = self._on_call_key
         self.calls: dict[str, asyncio.Task] = {}
         self.active_calls: dict[str, CallRoom] = {}
+        self.call_contexts: dict[str, CallContext] = {}
         # Keys that arrived before the matching LiveKit connect (publishers
         # share their current key the moment they see our membership state).
         self.pending_keys: dict[str, list[tuple[str, str, bytes, int]]] = {}
@@ -106,10 +118,66 @@ class Bot:
         # plain "{user_id}:{device_id}" form.
         identity = f"{sender}:{device_id}"
         call = self.active_calls.get(room_id)
-        if call is not None and call.set_participant_key(identity, key, index):
-            return
+        if call is not None:
+            try:
+                if call.set_participant_key(identity, key, index):
+                    return
+            except ValueError:
+                log.warning("rejected invalid call key from %s", identity)
+                return
         self.pending_keys.setdefault(room_id, []).append((sender, device_id, key, index))
         log.info("buffered call key from %s for %s (pre-connect)", identity, room_id)
+
+    async def _sync_outline_video_encryption(
+        self,
+        ctx: CallContext,
+        *,
+        initialize: bool,
+    ) -> None:
+        """Distribute/rotate our key before publishing or RTC membership changes."""
+        if not initialize and ctx.outline_media_key is None:
+            return
+        async with ctx.outline_key_lock:
+            # Always fetch under the same lock as installation. A snapshot taken
+            # earlier by tick() could otherwise overwrite a newer first publish.
+            devices = await self.matrix.active_rtc_devices(ctx.room_id)
+            current = frozenset(
+                device
+                for device in devices
+                if (device.user_id, device.device_id)
+                != (self.cfg.user_id, self.cfg.device_id)
+            )
+            ctx.rtc_devices = current
+            if ctx.outline_media_key is None and not initialize:
+                return
+            if (
+                ctx.outline_media_key is not None
+                and ctx.outline_key_members == current
+            ):
+                return
+
+            initial = ctx.outline_media_key is None
+            index = 0 if initial else (ctx.outline_media_key_index + 1) % 255
+            if (
+                initial
+                and not current
+                and getattr(getattr(ctx.call, "room", None), "remote_participants", {})
+            ):
+                raise RuntimeError("No eligible MatrixRTC devices for outbound video key")
+            key = secrets.token_bytes(32)
+            recipients = sorted(current, key=lambda d: d.target)
+            await self.matrix.distribute_call_key(ctx.room_id, key, index, recipients)
+            # Element Call waits before using a rotated key so receivers have
+            # the to-device event before frames encrypted with it arrive. This
+            # also applies when the 255-slot index wraps back to zero.
+            if not initial:
+                await asyncio.sleep(1)
+            if ctx.call is None:
+                raise RuntimeError("Cannot install an outbound key before LiveKit connects")
+            ctx.call.set_local_media_key(key, index)
+            ctx.outline_media_key = key
+            ctx.outline_media_key_index = index
+            ctx.outline_key_members = current
 
     async def run(self) -> None:
         syncer = asyncio.ensure_future(self.matrix.sync_forever())
@@ -139,7 +207,20 @@ class Bot:
 
         our_membership = f"{self.cfg.user_id}:{self.cfg.device_id}"
         for room_id in joined:
-            sessions = await self.matrix.active_rtc_sessions(room_id)
+            try:
+                sessions, _ = await self.matrix.active_rtc_state(room_id)
+            except Exception:
+                # One unreadable room must not stall discovery in later rooms.
+                log.exception("[%s] MatrixRTC state fetch failed", room_id)
+                continue
+            ctx = self.call_contexts.get(room_id)
+            if ctx is not None and ctx.outline_qa is not None:
+                try:
+                    await self._sync_outline_video_encryption(ctx, initialize=False)
+                except Exception:
+                    # A failed rotation keeps the previous key and is retried on
+                    # the next poll without affecting transcription/other rooms.
+                    log.exception("[%s] outbound call-key rotation failed", room_id)
             # msc3401 member state can hold stale entries until their
             # delayed-leave expires; a 5 s cool-down after each call keeps us
             # from re-joining instantly on those tails.
@@ -171,8 +252,10 @@ class Bot:
     async def _call_task(self, room_id: str) -> None:
         call = CallRoom(room_id)
         ctx = CallContext(room_id)
+        self.call_contexts[room_id] = ctx
         track_tasks: dict[tuple[str, str], asyncio.Task] = {}
         insights_task: asyncio.Task | None = None
+        outline_answerer: OutlineQA | None = None
         try:
             # Force a real leave→join transition BEFORE connecting: publishers
             # only Olm-encrypt their current media key when they see a member
@@ -191,16 +274,26 @@ class Bot:
             await self.matrix.set_call_membership(room_id, True)
             for sender, device_id, key, index in self.pending_keys.pop(room_id, []):
                 call.set_participant_key(f"{sender}:{device_id}", key, index)
-            if self.cfg.post_to_room:
-                banner = (
-                    "📝 Transkribering aktiv — mötet transkriberas till "
-                    "Berget realtime. Svar i den här tråden."
-                )
-                ctx.thread_root = await self.matrix.post_message(room_id, banner)
-                ctx.poster = SegmentPoster(self.matrix, room_id, ctx.thread_root)
+            # Q&A gets a thread even when raw transcript posting is disabled:
+            # its sourced text answer is the accessibility/failure fallback.
+            if self.cfg.post_to_room or self.cfg.outline_qa_enabled:
+                if self.cfg.post_to_room:
+                    banner = (
+                        "📝 Transcription active — audio is transcribed with "
+                        "Berget Realtime. Replies are in this thread."
+                    )
+                else:
+                    banner = "📚 Outline Q&A active — answers and sources appear in this thread."
+                try:
+                    ctx.thread_root = await self.matrix.post_message(room_id, banner)
+                except Exception:
+                    # Optional posting must never tear down audio transcription.
+                    log.exception("[%s] meeting thread creation failed", room_id)
+                if self.cfg.post_to_room:
+                    ctx.poster = SegmentPoster(self.matrix, room_id, ctx.thread_root)
             # Tolk (LiveText): en session per samtal — länken postas i tråden,
             # segment och insikter pushas löpande. Kräver tråden för synlighet.
-            if self.cfg.tolk_enabled and ctx.thread_root is not None:
+            if self.cfg.post_to_room and self.cfg.tolk_enabled and ctx.thread_root is not None:
                 ctx.tolk = TolkClient(
                     self.cfg.tolk_base_url,
                     self.cfg.tolk_ingest_key,
@@ -209,6 +302,37 @@ class Bot:
                 if url := await ctx.tolk.create_session():
                     await self._post_tolk_link(ctx, url)
                 insights_task = asyncio.ensure_future(self._insights_loop(ctx))
+
+            if self.cfg.outline_qa_requested and not self.cfg.outline_qa_enabled:
+                log.warning(
+                    "Outline Q&A requested but disabled: OUTLINE_API_KEY and "
+                    "OUTLINE_COLLECTION_IDS are also required"
+                )
+            if self.cfg.outline_qa_enabled:
+                outline_answerer = OutlineQA(
+                    outline_base_url=self.cfg.outline_base_url,
+                    outline_api_key=self.cfg.outline_api_key,
+                    collection_ids=self.cfg.outline_collection_ids,
+                    berget_api_base=self.cfg.berget_api_base,
+                    berget_api_key=self.cfg.berget_api_key,
+                    model=self.cfg.outline_qa_model,
+                    search_limit=self.cfg.outline_search_limit,
+                )
+                ctx.outline_qa = OutlineQAVideoWorker(
+                    answerer=outline_answerer.answer,
+                    video=LiveKitAnswerVideo(
+                        call.room,
+                        before_publish=lambda: self._sync_outline_video_encryption(
+                            ctx, initialize=True
+                        ),
+                    ),
+                    on_answer=lambda speaker, answer: self._post_outline_answer(
+                        ctx, speaker, answer
+                    ),
+                    queue_size=self.cfg.outline_qa_queue_size,
+                    dedup_seconds=self.cfg.outline_qa_dedup_seconds,
+                )
+                ctx.outline_qa.start()
 
             membership_refresh = time.time()
             empty_since: float | None = None
@@ -268,9 +392,15 @@ class Bot:
                 t.cancel()
             if track_tasks:
                 await asyncio.gather(*track_tasks.values(), return_exceptions=True)
+            if ctx.outline_qa is not None:
+                await ctx.outline_qa.close()
+            if outline_answerer is not None:
+                await outline_answerer.close()
             await call.close()
             self.active_calls.pop(room_id, None)
+            self.call_contexts.pop(room_id, None)
             self.pending_keys.pop(room_id, None)
+            ctx.outline_media_key = None
             try:
                 await self.matrix.set_call_membership(room_id, False)
             except Exception:
@@ -285,7 +415,7 @@ class Bot:
         when the tolk pod restarted and the session had to be recreated)."""
         if not self.cfg.post_to_room or ctx.thread_root is None:
             return
-        prefix = "📡 Livetextning + insikter (ny länk)" if updated else "📡 Livetextning + insikter"
+        prefix = "📡 Live captions + insights (new link)" if updated else "📡 Live captions + insights"
         try:
             await self.matrix.post_message(
                 ctx.room_id,
@@ -327,6 +457,49 @@ class Bot:
                     await self._post_tolk_link(ctx, new_url, updated=True)
                 last_pushed[key] = text
 
+    async def _post_outline_answer(
+        self, ctx: CallContext, speaker: str, answer: OutlineAnswer
+    ) -> None:
+        """Accessible text companion to the video card, with clickable sources."""
+        if ctx.thread_root is None:
+            try:
+                ctx.thread_root = await self.matrix.post_message(
+                    ctx.room_id,
+                    "📚 Outline Q&A active — answers and sources appear in this thread.",
+                )
+            except Exception:
+                log.exception("[%s] Q&A thread retry failed", ctx.room_id)
+                return
+            if ctx.thread_root is None:
+                return
+        plain = (
+            f"📚 Outline answer — {speaker}\n"
+            f"Q: {answer.question}\n\n{answer.text}"
+        )
+        html_parts = [
+            f"📚 <b>Outline answer</b> — {html.escape(speaker)}",
+            f"<b>Q:</b> {html.escape(answer.question)}",
+            html.escape(answer.text).replace("\n", "<br>"),
+        ]
+        if answer.sources:
+            source_lines = [
+                f"[{index}] {source.title}: {source.url}"
+                for index, source in enumerate(answer.sources, start=1)
+            ]
+            plain += "\n\nSources:\n" + "\n".join(source_lines)
+            html_parts.append("<b>Sources:</b>")
+            html_parts.extend(
+                f'[{index}] <a href="{html.escape(source.url, quote=True)}">'
+                f"{html.escape(source.title)}</a>"
+                for index, source in enumerate(answer.sources, start=1)
+            )
+        await self.matrix.post_message(
+            ctx.room_id,
+            plain,
+            html="<br>".join(html_parts),
+            thread_root=ctx.thread_root,
+        )
+
     async def _close_call(self, ctx: CallContext, duration_s: int) -> None:
         """Post end-of-call notes: LLM renskrivning, raw transcript fallback."""
         room_id = ctx.room_id
@@ -337,7 +510,7 @@ class Bot:
             try:
                 await self.matrix.post_message(
                     room_id,
-                    "📝 Transkriberingen avslutad — inget tal fångades.",
+                    "📝 Transcription ended — no speech was captured.",
                     thread_root=ctx.thread_root,
                 )
             except Exception:
@@ -355,8 +528,8 @@ class Bot:
         # Fallback: råtranskriptet rakt av om LLM-renskrivningen misslyckas.
         if not summary_html:
             summary_html = "<br>".join(html.escape(line) for line in ctx.transcript)
-        plain = f"📄 Mötesanteckningar ({minutes} min)\n\n" + "\n".join(ctx.transcript)
-        body = f"📄 <b>Mötesanteckningar</b> ({minutes} min)<br>{summary_html}"
+        plain = f"📄 Meeting notes ({minutes} min)\n\n" + "\n".join(ctx.transcript)
+        body = f"📄 <b>Meeting notes</b> ({minutes} min)<br>{summary_html}"
         try:
             await self.matrix.post_message(
                 room_id,
@@ -379,6 +552,8 @@ class Bot:
                 return
             log.info("[%s] %s: %s", ctx.room_id, sp, text)
             ctx.add(sp, text)
+            if ctx.outline_qa is not None:
+                ctx.outline_qa.submit(sp, text)
             if self.cfg.post_to_room and ctx.poster is not None:
                 try:
                     await ctx.poster.add(sp, text)
@@ -408,7 +583,7 @@ class Bot:
                 self.display_cache[base] = await self.matrix.display_name(room_id, base)
             return self.display_cache[base]
         # Slot-style identity (base64 hash) — no reliable matrix mapping server-side.
-        return f"Deltagare {ident[:6]}"
+        return f"Participant {ident[:6]}"
 
 
 async def _start_health_server(port: int = 8080) -> None:

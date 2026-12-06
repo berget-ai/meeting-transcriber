@@ -110,13 +110,24 @@ class CallRoom:
         log.info("LiveKit connected to %s (%d remote participants)", url, len(self.room.remote_participants))
 
     def set_participant_key(self, identity: str, key: bytes, index: int) -> bool:
-        """Install a 16-byte call media key for a participant (Olm to-device)."""
+        """Install a received 16/32-byte call media key for a participant."""
+        if len(key) not in (16, 32) or not 0 <= index < 255:
+            raise ValueError("Invalid MatrixRTC media key or key-ring index")
         kp = getattr(self.room.e2ee_manager, "key_provider", None)
         if kp is None:
             return False
         kp.set_key(identity, key, index)
         log.info("call key installed for %s (index %d)", identity, index)
         return True
+
+    def set_local_media_key(self, key: bytes, index: int) -> None:
+        """Install our outbound key and retarget only our sender cryptors."""
+        identity = self.room.local_participant.identity
+        if not self.set_participant_key(identity, key, index):
+            raise RuntimeError("LiveKit E2EE key provider is unavailable")
+        for cryptor in self.room.e2ee_manager.frame_cryptors():
+            if cryptor.participant_identity == identity:
+                cryptor.set_key_index(index)
 
     async def close(self) -> None:
         try:
